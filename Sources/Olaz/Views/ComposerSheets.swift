@@ -137,13 +137,14 @@ struct ReminderComposeSheet: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Chọn thời gian").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
-                Picker("Chọn thời gian", selection: Binding(get: { choice }, set: pick)) {
+                Picker("Chọn thời gian", selection: $choice) {
                     Text("15 phút nữa").tag(TimeChoice.in15)
                     Text("30 phút nữa").tag(TimeChoice.in30)
                     Text("9:00 ngày mai").tag(TimeChoice.tomorrow9)
                     Text("Khác").tag(TimeChoice.custom)
                 }
                 .pickerStyle(.segmented).labelsHidden()
+                .onChange(of: choice) { _, next in pick(next) }
                 if choice == .custom {
                     DatePicker("Chọn ngày nhắc hẹn", selection: $start, in: Calendar.current.startOfDay(for: now)..., displayedComponents: [.date, .hourAndMinute])
                         .environment(\.locale, Locale(identifier: "vi_VN"))
