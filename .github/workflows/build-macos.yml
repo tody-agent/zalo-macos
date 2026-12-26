@@ -45,8 +45,11 @@ jobs:
         run: |
           CGO_ENABLED=0 go vet ./...
 
+      - name: Build universal FingerprintHelper
+        run: ./scripts/build-fingerprint-helper.sh
+
       - name: Run Swift test suite
-        run: swift test
+        run: swift test --no-parallel
 
       - name: Build universal Release Olaz.app bundle
         run: OLAZ_UNIVERSAL=1 OLAZ_VERSION=1.1.1-hardened OLAZ_BUILD=1.1.1 ./scripts/make-app.sh release
@@ -61,6 +64,10 @@ jobs:
           lipo -archs build/Olaz.app/Contents/MacOS/Olaz | grep -q arm64
           lipo -archs build/Olaz.app/Contents/MacOS/Olaz | grep -q x86_64
           lipo -archs build/Olaz.app/Contents/MacOS/olaz-fingerprint-helper | grep -q arm64
+          lipo -archs build/Olaz.app/Contents/MacOS/olaz-fingerprint-helper | grep -q x86_64
+          test -n "$(find build/Olaz.app/Contents/Resources/Olaz_Olaz.bundle -name 'bridge.js')"
+          test -n "$(find build/Olaz.app/Contents/Resources/Olaz_Olaz.bundle -name 'bridge-table.json')"
+          test -n "$(find build/Olaz.app/Contents/Resources/Olaz_Olaz.bundle -name 'libsignal-protocol.js')"
           codesign --verify --deep --strict --verbose=2 build/Olaz.app
           codesign -d --entitlements :- build/Olaz.app
 

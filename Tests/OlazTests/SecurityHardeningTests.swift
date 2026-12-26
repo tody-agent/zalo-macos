@@ -171,4 +171,11 @@ import Foundation
         }
         await host.closeAll()
     }
+
+    @Test func resourceLocatorFindsAllBundledSubdirectories() {
+        #expect(ResourceLocator.url(for: "vendor/libsignal-protocol.js", in: "JSModules") != nil)
+        #expect(ResourceLocator.url(for: "zalo-e2ee.js", in: "JSModules") != nil)
+        #expect(ResourceLocator.url(for: "bridge.js", in: "HostScripts") != nil)
+        #expect(ResourceLocator.url(for: "bridge-table.json", in: "Resources") != nil)
+    }
 }

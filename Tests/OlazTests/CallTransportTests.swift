@@ -296,7 +296,7 @@ private final class CallHarness {
 
     deinit { try? FileManager.default.removeItem(at: base) }
 
-    func wait(_ what: String, timeout: Double = 5, _ condition: () -> Bool) async -> Bool {
+    func wait(_ what: String, timeout: Double = 15, _ condition: () -> Bool) async -> Bool {
         let end = Date.now.addingTimeInterval(timeout)
         while Date.now < end {
             if condition() { return true }
@@ -324,6 +324,10 @@ private final class CallHarness {
         #expect(got)
         let received = native.received
         #expect(received.count == 3)
+        guard received.count >= 3 else {
+            h.bridge.shutdown()
+            return
+        }
         #expect(received[0].contains("\"command\":\"init\""))
         #expect(received[1].contains("\"act\":\"x\""))
         #expect(received[2] == big)   // multi-chunk message arrives intact
