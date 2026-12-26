@@ -10,8 +10,13 @@ BUNDLE_ID="app.olaz.mac"
 # Marketing version and build number; scripts/release.sh sets them for a tagged release.
 VERSION="${OLAZ_VERSION:-1.0}"
 BUILD_NUMBER="${OLAZ_BUILD:-$VERSION}"
-swift build -c "$CONFIG"
-BIN=".build/${CONFIG}/Olaz"
+ARCH_ARGS=()
+if [[ "${OLAZ_UNIVERSAL:-0}" == "1" ]]; then
+    ARCH_ARGS=(--arch arm64 --arch x86_64)
+fi
+swift build -c "$CONFIG" "${ARCH_ARGS[@]}"
+BIN_DIR="$(swift build -c "$CONFIG" "${ARCH_ARGS[@]}" --show-bin-path)"
+BIN="${BIN_DIR}/Olaz"
 
 # The fingerprint helper (Chromium's TLS/HTTP2 for all requests); its absence is survivable —
 # Olaz falls back to URLSession — but releases always carry it.
@@ -30,11 +35,15 @@ fi
 cp Assets/olaz.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # SwiftPM resource bundle (JSModules/, Resources/) — found via ResourceLocator.
-RES_BUNDLE=".build/${CONFIG}/Olaz_Olaz.bundle"
-if [[ -d "$RES_BUNDLE" ]]; then
+RES_BUNDLE="${BIN_DIR}/Olaz_Olaz.bundle"
+if [[ ! -d "$RES_BUNDLE" ]]; then
+    RES_BUNDLE="$(find .build -maxdepth 4 -type d -name 'Olaz_Olaz.bundle' | head -n 1)"
+fi
+if [[ -n "$RES_BUNDLE" && -d "$RES_BUNDLE" ]]; then
     cp -R "$RES_BUNDLE" "$APP/Contents/Resources/"
 else
-    echo "warning: $RES_BUNDLE missing — JS modules will not load" >&2
+    echo "error: Olaz_Olaz.bundle missing — JS modules will not load" >&2
+    exit 1
 fi
 
 cat > "$APP/Contents/Info.plist" << PLIST

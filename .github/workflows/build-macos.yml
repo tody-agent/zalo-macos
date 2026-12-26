@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-26
+    runs-on: macos-26-intel
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,36 +48,41 @@ jobs:
       - name: Run Swift test suite
         run: swift test
 
-      - name: Build Release Olaz.app bundle
-        run: OLAZ_VERSION=1.1.1-hardened OLAZ_BUILD=1.1.1 ./scripts/make-app.sh release
+      - name: Build universal Release Olaz.app bundle
+        run: OLAZ_UNIVERSAL=1 OLAZ_VERSION=1.1.1-hardened OLAZ_BUILD=1.1.1 ./scripts/make-app.sh release
 
       - name: Verify app bundle and code signature
         run: |
           test -x build/Olaz.app/Contents/MacOS/Olaz
           test -x build/Olaz.app/Contents/MacOS/olaz-fingerprint-helper
           test -d build/Olaz.app/Contents/Resources/Olaz_Olaz.bundle
+          file build/Olaz.app/Contents/MacOS/Olaz
+          file build/Olaz.app/Contents/MacOS/olaz-fingerprint-helper
+          lipo -archs build/Olaz.app/Contents/MacOS/Olaz | grep -q arm64
+          lipo -archs build/Olaz.app/Contents/MacOS/Olaz | grep -q x86_64
+          lipo -archs build/Olaz.app/Contents/MacOS/olaz-fingerprint-helper | grep -q arm64
           codesign --verify --deep --strict --verbose=2 build/Olaz.app
           codesign -d --entitlements :- build/Olaz.app
 
       - name: Package DMG and ZIP installers
         run: |
           mkdir -p dist
-          ditto -c -k --keepParent build/Olaz.app dist/Olaz-macos-arm64.zip
+          ditto -c -k --keepParent build/Olaz.app dist/Olaz-macos-universal.zip
           STAGE="$(mktemp -d)"
           cp -R build/Olaz.app "$STAGE/Olaz.app"
           ln -s /Applications "$STAGE/Applications"
-          hdiutil create -volname "Olaz" -srcfolder "$STAGE" -ov -format UDZO dist/Olaz-macos-arm64.dmg
+          hdiutil create -volname "Olaz" -srcfolder "$STAGE" -ov -format UDZO dist/Olaz-macos-universal.dmg
           rm -rf "$STAGE"
-          (cd dist && shasum -a 256 Olaz-macos-arm64.dmg Olaz-macos-arm64.zip | tee SHA256SUMS.txt)
+          (cd dist && shasum -a 256 Olaz-macos-universal.dmg Olaz-macos-universal.zip | tee SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Olaz-macos-arm64-installer
+          name: Olaz-macos-universal-installer
           path: |
-            dist/Olaz-macos-arm64.dmg
-            dist/Olaz-macos-arm64.zip
+            dist/Olaz-macos-universal.dmg
+            dist/Olaz-macos-universal.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
