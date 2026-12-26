@@ -187,7 +187,9 @@ extension ZaloEngine {
     /// A local file to draw the item's thumbnail from (photo: the image itself; video: the video).
     func cloudThumbnail(for key: String) async -> MediaResolution {
         guard let json = await callCloud("thumb", key) as? [String: Any] else { return .unavailable }
-        return MediaResolution(json: json)
+        let res = MediaResolution(json: json)
+        if case .file(let file) = res, !MediaLoader.isAllowedLocalFile(file) { return .unavailable }
+        return res
     }
 
     /// Downloads the whole item through the official downloader (cached in the official zCloud folder).
@@ -196,9 +198,17 @@ extension ZaloEngine {
         switch json["state"] as? String {
         case "ok":
             guard let path = json["path"] as? String, path.hasPrefix("/") else { return .failed("Không tìm thấy tệp đã tải.") }
+            let fileURL = URL(fileURLWithPath: path)
+            let downloadsRoot = ZaloPlatform.canonicalPath(FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].path)
+            let canonical = ZaloPlatform.canonicalPath(path)
+            guard !canonical.isEmpty,
+                  MediaLoader.isAllowedLocalFile(fileURL)
+                    || (!downloadsRoot.isEmpty && canonical.hasPrefix(downloadsRoot + "/")) else {
+                return .failed("Không tìm thấy tệp đã tải.")
+            }
             let ms = (json["date"] as? NSNumber)?.doubleValue ?? 0
             return .ready(CloudFile(
-                url: URL(fileURLWithPath: path), kind: CloudItemKind(rawValue: json["kind"] as? String ?? "") ?? .other,
+                url: URL(fileURLWithPath: canonical), kind: CloudItemKind(rawValue: json["kind"] as? String ?? "") ?? .other,
                 title: json["title"] as? String ?? "", ext: json["ext"] as? String ?? "",
                 size: (json["size"] as? NSNumber)?.int64Value ?? 0, date: ms > 0 ? Date(timeIntervalSince1970: ms / 1000) : nil))
         case "expired": return .expired

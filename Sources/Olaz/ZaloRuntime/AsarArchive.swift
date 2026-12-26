@@ -71,13 +71,18 @@ final class AsarArchive: @unchecked Sendable {
         let key = normalize(path)
         guard let entry = entries[key] else { return nil }
         if entry.unpacked {
-            let unpackedURL = url.deletingLastPathComponent()
-                .appendingPathComponent("app.asar.unpacked")
-                .appendingPathComponent(key)
-            return try? Data(contentsOf: unpackedURL)
+            let unpackedRoot = url.deletingLastPathComponent().appendingPathComponent("app.asar.unpacked")
+            let unpackedURL = unpackedRoot.appendingPathComponent(key)
+            let rootCanonical = ZaloPlatform.canonicalPath(unpackedRoot.path)
+            let fileCanonical = ZaloPlatform.canonicalPath(unpackedURL.path)
+            guard !rootCanonical.isEmpty, fileCanonical.hasPrefix(rootCanonical + "/") else { return nil }
+            return try? Data(contentsOf: URL(fileURLWithPath: fileCanonical))
         }
+        guard entry.offset >= 0, entry.size >= 0, base >= 0,
+              base <= data.count,
+              entry.offset <= data.count - base,
+              entry.size <= data.count - (base + entry.offset) else { return nil }
         let start = base + entry.offset
-        guard start + entry.size <= data.count else { return nil }
         return data.subdata(in: start..<(start + entry.size))
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import WebKit
 import os
 
@@ -10,6 +11,12 @@ private let bridgeLog = Logger(subsystem: "app.olaz", category: "bridge")
 @MainActor
 final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
     static let handlerName = "zbridge"
+
+    let syncToken: String = {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }()
 
     enum Mode: String {
         case async, sync, event, off, noop, value
@@ -104,6 +111,7 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
             "members": modes.mapValues(\.rawValue),
             "values": values.mapValues { Self.toJS($0) },
             "ipc": ipcTable,
+            "syncToken": syncToken,
         ]
         let data = (try? JSONSerialization.data(withJSONObject: spec)) ?? Data("{}".utf8)
         return "window.__zaloBridgeSpec = \(String(decoding: data, as: UTF8.self));"
@@ -114,7 +122,7 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// `webContents.send(channel, ...args)`.
     @discardableResult
     func send(_ channel: String, _ args: [Any] = []) -> Bool {
-        guard let webView else { return false }
+        guard let webView, OfficialClientHost.isTrustedOrigin(webView.url) else { return false }
         webView.callAsyncJavaScript(
             "return window.__zaloBridge.ipcEmit(channel, args)",
             arguments: ["channel": channel, "args": args.map(Self.toJS)],
@@ -125,7 +133,7 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     /// Zalo's `webContents.invoke(channel, ...args)` — main asks a renderer PROVIDE handler.
     func invokeRenderer(_ channel: String, _ args: [Any] = []) async throws -> Any? {
-        guard let webView else { throw BridgeError(message: "no renderer") }
+        guard let webView, OfficialClientHost.isTrustedOrigin(webView.url) else { throw BridgeError(message: "no trusted renderer") }
         let result = try await webView.callAsyncJavaScript(
             "return await window.__zaloBridge.ipcInvokeRenderer(channel, args)",
             arguments: ["channel": channel, "args": args.map(Self.toJS)],
@@ -137,7 +145,7 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// Events for path-keyed members.
     @discardableResult
     func emit(_ path: String, _ args: [Any] = [], withEvent: Bool = true) -> Bool {
-        guard subscriptions.contains(path), let webView else { return false }
+        guard subscriptions.contains(path), let webView, OfficialClientHost.isTrustedOrigin(webView.url) else { return false }
         webView.callAsyncJavaScript(
             withEvent ? "window.__zaloBridge.emit(path, args)" : "window.__zaloBridge.emitRaw(path, args)",
             arguments: ["path": path, "args": args.map(Self.toJS)],
@@ -153,6 +161,10 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
         didReceive message: WKScriptMessage,
         replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
+        guard OfficialClientHost.isTrustedMainFrame(message.frameInfo) else {
+            replyHandler(nil, "untrusted frame")
+            return
+        }
         guard let body = message.body as? [String: Any], let kind = body["kind"] as? String else {
             replyHandler(nil, "bad bridge message")
             return
@@ -220,12 +232,20 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
-    /// Synchronous calls arrive as a blocking XHR to `zalo-app://bridge/sync`.
-    func handleSyncRequest(_ body: Data) -> Data {
+    /// Synchronous calls arrive as a blocking XHR to `zalo-app://local/__olaz/bridge-sync`.
+    func handleSyncRequest(_ body: Data, requiredToken: String? = nil, headerToken: String? = nil) -> Data {
         var response: [String: Any] = [:]
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             response["error"] = "bad sync request"
             return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
+        }
+        if let requiredToken {
+            let bodyToken = json["token"] as? String
+            guard !requiredToken.isEmpty,
+                  Self.constantTimeEquals(headerToken, requiredToken) || Self.constantTimeEquals(bodyToken, requiredToken) else {
+                response["error"] = "unauthorized sync request"
+                return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
+            }
         }
         let args = (json["args"] as? [Any] ?? []).map(Self.fromJS)
         let handler: SyncHandler?
@@ -249,6 +269,15 @@ final class ZaloBridge: NSObject, WKScriptMessageHandlerWithReply {
             response["value"] = Self.toJS(nil)
         }
         return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
+    }
+
+    private nonisolated static func constantTimeEquals(_ lhs: String?, _ rhs: String) -> Bool {
+        guard let lhs else { return false }
+        let a = Array(lhs.utf8), b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
     }
 
     // MARK: Value conversion (binary travels as {__bytes: base64})

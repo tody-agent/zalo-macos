@@ -7,11 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,12 +168,6 @@ func handleConn(nc net.Conn) {
 			if id == "" {
 				continue
 			}
-			if debugPath := os.Getenv("FP_DEBUG"); debugPath != "" {
-				if file, err := os.OpenFile(debugPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-					fmt.Fprintf(file, "REQ-LINE: %q\n", line)
-					file.Close()
-				}
-			}
 			go func(id, jsonSpec string) {
 				defer releaseCancel(id)
 				spec := httpRequestSpec{}
@@ -245,6 +237,15 @@ func splitCommand(line string) (command, id, rest string) {
 
 // ---- HTTP ----
 
+func cleanHeaderPart(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func newUpstreamRequest(ctx context.Context, spec httpRequestSpec) (*http.Request, error) {
 	var body io.Reader
 	if spec.BodyB64 != "" {
@@ -262,11 +263,12 @@ func newUpstreamRequest(ctx context.Context, spec httpRequestSpec) (*http.Reques
 	// registered there are dropped. Registering every header also pins the wire order.
 	var order []string
 	for _, header := range spec.Headers {
-		if header[0] == "" {
+		name := strings.TrimSpace(cleanHeaderPart(header[0]))
+		if name == "" {
 			continue
 		}
-		request.Header.Set(header[0], header[1])
-		order = append(order, header[0])
+		request.Header.Set(name, cleanHeaderPart(header[1]))
+		order = append(order, name)
 	}
 	request.Header[http.HeaderOrderKey] = order
 	return request, nil
@@ -295,12 +297,6 @@ func performRequest(c *conn, id string, spec httpRequestSpec) {
 	if err != nil {
 		_ = c.writeJSONLine("ERR "+id+" ", httpResponseSpec{Error: err.Error()})
 		return
-	}
-	if debugPath := os.Getenv("FP_DEBUG"); debugPath != "" {
-		if file, err := os.OpenFile(debugPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-			fmt.Fprintf(file, "REQ-HEADERS: %v\n", request.Header)
-			file.Close()
-		}
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -353,12 +349,6 @@ func performStream(c *conn, id string, spec httpRequestSpec) {
 	if err != nil {
 		_ = c.writeJSONLine("ERR "+id+" ", httpResponseSpec{Error: err.Error()})
 		return
-	}
-	if debugPath := os.Getenv("FP_DEBUG"); debugPath != "" {
-		if file, err := os.OpenFile(debugPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-			fmt.Fprintf(file, "REQ-HEADERS: %v\n", request.Header)
-			file.Close()
-		}
 	}
 	response, err := client.Do(request)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,11 +90,12 @@ func openWebSocket(c *conn, id, jsonSpec string) {
 	header := make(http0.Header)
 	var order []string
 	for _, entry := range spec.Headers {
-		if entry[0] == "" {
+		name := strings.TrimSpace(cleanHeaderPart(entry[0]))
+		if name == "" {
 			continue
 		}
-		header.Set(entry[0], entry[1])
-		order = append(order, entry[0])
+		header.Set(name, cleanHeaderPart(entry[1]))
+		order = append(order, name)
 	}
 	// fhttp only sends headers registered in HeaderOrderKey (in that order).
 	header[http0.HeaderOrderKey] = order
@@ -122,6 +124,7 @@ func openWebSocket(c *conn, id, jsonSpec string) {
 		}{Error: reason, Status: status})
 		return
 	}
+	ws.SetReadLimit(64 << 20)
 
 	session := &wsSession{id: id, conn: ws, onCancel: cancel}
 	wsMu.Lock()

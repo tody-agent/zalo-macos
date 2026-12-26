@@ -21,6 +21,21 @@ final class OfficialClientHost: NSObject {
     }
 
     static let scheme = "zalo-app"
+    nonisolated static func isTrustedOrigin(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return url.scheme?.lowercased() == Self.scheme
+            && url.host()?.lowercased() == "local"
+            && url.port == nil
+    }
+
+    @MainActor static func isTrustedMainFrame(_ frame: WKFrameInfo?) -> Bool {
+        guard let frame, frame.isMainFrame else { return false }
+        let origin = frame.securityOrigin
+        return origin.protocol.lowercased() == Self.scheme
+            && origin.host.lowercased() == "local"
+            && origin.port == 0
+    }
+
     /// Development hook: receives host diagnostics (missing files, crashes).
     nonisolated(unsafe) static var diagnostics: ((String) -> Void)?
 
@@ -28,6 +43,7 @@ final class OfficialClientHost: NSObject {
     let bridge = ZaloBridge()
     let network: NetworkProxy
     let webView: WKWebView
+    weak var platform: ZaloPlatform?
     private let schemeHandler: AsarSchemeHandler
     private let consoleHandler = ConsoleHandler()
     private let stateHandler = StateHandler()
@@ -40,6 +56,7 @@ final class OfficialClientHost: NSObject {
     private var debugWindow: NSWindow?
     private let pathMonitor = NWPathMonitor()
     private(set) var currentPage: Page?
+    private var isShuttingDown = false
 
     /// Renderer console output and uncaught errors.
     var onConsole: ((String) -> Void)? {
@@ -84,13 +101,17 @@ final class OfficialClientHost: NSObject {
         content.addScriptMessageHandler(network, contentWorld: .page, name: NetworkProxy.handlerName)
         content.addScriptMessageHandler(bridge, contentWorld: .page, name: ZaloBridge.handlerName)
         let diagnostics = ProcessInfo.processInfo.environment["OLAZ_TRACE_WORKERS"] != nil ? "window.__zaloTraceWorkers = true;" : ""
-        for script in [diagnostics, ConsoleHandler.script, Self.hostScript("network-shim"), bridge.specScript(), Self.hostScript("local-modules"), Self.hostScript("bridge"), Self.hostScript("sqlite-host"), Self.hostScript("state-adapter"), Self.hostScript("chat-adapter"), Self.hostScript("media-store-adapter"), Self.hostScript("card-actions-adapter"), Self.hostScript("sticker-adapter"), Self.hostScript("composer-adapter"), Self.hostScript("message-actions-adapter"), Self.hostScript("transfer-adapter"), Self.hostScript("conversations-adapter"), Self.hostScript("conversation-actions-adapter"), Self.hostScript("contacts-adapter"), Self.hostScript("group-create-adapter"), Self.hostScript("notification-adapter"), Self.hostScript("zcloud-adapter"), Self.hostScript("poll-adapter"), Self.hostScript("call-adapter")] {
-            content.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        for script in [diagnostics, ConsoleHandler.script, Self.hostScript("network-shim"), bridge.specScript(), Self.hostScript("local-modules"), Self.hostScript("bridge"), Self.hostScript("sqlite-host"), "try{delete window.__zaloBridgeSpec;}catch{}", Self.hostScript("state-adapter"), Self.hostScript("chat-adapter"), Self.hostScript("media-store-adapter"), Self.hostScript("card-actions-adapter"), Self.hostScript("sticker-adapter"), Self.hostScript("composer-adapter"), Self.hostScript("message-actions-adapter"), Self.hostScript("transfer-adapter"), Self.hostScript("conversations-adapter"), Self.hostScript("conversation-actions-adapter"), Self.hostScript("contacts-adapter"), Self.hostScript("group-create-adapter"), Self.hostScript("notification-adapter"), Self.hostScript("zcloud-adapter"), Self.hostScript("poll-adapter"), Self.hostScript("call-adapter")] {
+            content.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
 
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 720), configuration: config)
         webView.customUserAgent = ua
+        #if DEBUG
         webView.isInspectable = true
+        #else
+        webView.isInspectable = false
+        #endif
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -116,6 +137,7 @@ final class OfficialClientHost: NSObject {
     }
 
     func load(_ page: Page, query: [String: String]) {
+        isShuttingDown = false
         currentPage = page
         var components = URLComponents()
         components.scheme = Self.scheme
@@ -137,7 +159,8 @@ final class OfficialClientHost: NSObject {
                 "saveData": path.isConstrained,
             ]
             Task { @MainActor in
-                _ = try? await self?.webView.callAsyncJavaScript(
+                guard let self, !self.isShuttingDown, Self.isTrustedOrigin(self.webView.url) else { return }
+                _ = try? await self.webView.callAsyncJavaScript(
                     "window.__zaloNet && window.__zaloNet.connectionChanged(info)",
                     arguments: ["info": info], contentWorld: .page)
             }
@@ -146,7 +169,8 @@ final class OfficialClientHost: NSObject {
     }
 
     func evaluate(_ script: String) async -> Any? {
-        try? await webView.callAsyncJavaScript(script, contentWorld: .page)
+        guard !isShuttingDown, Self.isTrustedOrigin(webView.url) else { return nil }
+        return try? await webView.callAsyncJavaScript(script, contentWorld: .page)
     }
 
     /// Runs `script`, answering the open panel it opens (a file input clicked synchronously in it) with `urls`: the page
@@ -155,6 +179,7 @@ final class OfficialClientHost: NSObject {
     func evaluate(_ script: String, providingFiles urls: [URL]) async -> Any? {
         while openPanelBusy { await withCheckedContinuation { openPanelWaiters.append($0) } }
         openPanelBusy = true
+        platform?.authorizePickedFiles(urls)
         let id = UUID()
         pendingOpenPanel = (id, urls)
         let run = Task {
@@ -165,19 +190,23 @@ final class OfficialClientHost: NSObject {
         let deadline = Date().addingTimeInterval(15)
         while pendingOpenPanel?.id == id, !finishedPicks.contains(id), Date() < deadline { try? await Task.sleep(for: .milliseconds(20)) }
         if pendingOpenPanel?.id == id { pendingOpenPanel = nil }
+        let result = await run.value.value
+        if pendingOpenPanel?.id == id { pendingOpenPanel = nil }
+        finishedPicks.remove(id)
         openPanelBusy = false
         if !openPanelWaiters.isEmpty { openPanelWaiters.removeFirst().resume() }
-        let result = await run.value.value
-        finishedPicks.remove(id)
         return result
     }
 
     func shutdown() {
+        isShuttingDown = true
+        bridge.webView = nil
+        network.webView = nil
         pathMonitor.cancel()
         network.closeAllSockets()
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.stopLoading()
         webView.loadHTMLString("", baseURL: nil)
-        webView.configuration.userContentController.removeAllScriptMessageHandlers()
     }
 
     /// Shows the renderer's own DOM in a separate window (development aid only).
@@ -200,6 +229,7 @@ extension OfficialClientHost: WKUIDelegate {
     /// The page never shows its own file dialog: only a pick Swift made (`evaluate(_:providingFiles:)`) answers it.
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
+        guard Self.isTrustedMainFrame(frame) else { completionHandler(nil); return }
         let urls = pendingOpenPanel?.urls
         pendingOpenPanel = nil
         guard let urls, !urls.isEmpty else { completionHandler(nil); return }
@@ -213,6 +243,7 @@ extension OfficialClientHost: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !isShuttingDown, Self.isTrustedOrigin(webView.url) else { return }
         if let currentPage { onPageEvent?(.finishedLoading(currentPage)) }
     }
 
@@ -224,12 +255,27 @@ extension OfficialClientHost: WKNavigationDelegate {
         onPageEvent?(.failed(error))
     }
 
-    /// Only the renderer's own pages load in this view; links open in the browser.
+    /// Only the renderer's own pages load in this view; subframes cannot load external origins.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
-        if url.scheme == Self.scheme || url.scheme == "about" || url.scheme == "blob" || url.scheme == "data" { return .allow }
-        if action.targetFrame?.isMainFrame == false { return .allow }
-        if ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
+        if isShuttingDown && url.absoluteString == "about:blank" && action.targetFrame?.isMainFrame != false {
+            return .allow
+        }
+        if Self.isTrustedOrigin(url) { return .allow }
+        if action.targetFrame?.isMainFrame == false {
+            if url.absoluteString == "about:blank",
+               action.sourceFrame.securityOrigin.protocol.lowercased() == Self.scheme,
+               action.sourceFrame.securityOrigin.host.lowercased() == "local" {
+                return .allow
+            }
+            return .cancel
+        }
+        if ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+           debugWindow?.isVisible == true,
+           action.navigationType == .linkActivated,
+           Self.isTrustedMainFrame(action.sourceFrame) {
+            NSWorkspace.shared.open(url)
+        }
         return .cancel
     }
 
@@ -253,13 +299,34 @@ final class AsarSchemeHandler: NSObject, WKURLSchemeHandler {
         self.root = root
     }
 
+    private func reject(_ task: any WKURLSchemeTask, url: URL, status: Int) {
+        task.didReceive(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Cache-Control": "no-store"])!)
+        task.didFinish()
+    }
+
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         guard let url = task.request.url else { return }
+        guard OfficialClientHost.isTrustedOrigin(url) else {
+            reject(task, url: url, status: 403)
+            return
+        }
         // Same-origin endpoint: index.html's CSP (`connect-src 'self' …`) blocks other hosts.
         if url.path() == Self.bridgeSyncPath {
+            guard task.request.httpMethod?.uppercased() == "POST" else {
+                reject(task, url: url, status: 405)
+                return
+            }
+            if let origin = task.request.value(forHTTPHeaderField: "Origin")?.lowercased(),
+               origin.hasPrefix("http://") || origin.hasPrefix("https://") {
+                reject(task, url: url, status: 403)
+                return
+            }
             let body = task.request.httpBody ?? Data()
-            let data = MainActor.assumeIsolated { bridge?.handleSyncRequest(body) } ?? Data("{}".utf8)
-            respond(task, url: url, data: data, mime: "application/json")
+            let headerToken = task.request.value(forHTTPHeaderField: "X-Olaz-Bridge-Token")
+            let data = MainActor.assumeIsolated {
+                bridge.map { $0.handleSyncRequest(body, requiredToken: $0.syncToken, headerToken: headerToken) }
+            } ?? Data("{\"error\":\"bridge unavailable\"}".utf8)
+            respond(task, url: url, data: data, mime: "application/json", allowCORS: false)
             return
         }
         let path = url.path()
@@ -444,13 +511,15 @@ final class AsarSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
 
-    private func respond(_ task: any WKURLSchemeTask, url: URL, data: Data, mime: String) {
-        let headers = [
+    private func respond(_ task: any WKURLSchemeTask, url: URL, data: Data, mime: String, allowCORS: Bool = true) {
+        var headers = [
             "Content-Type": mime,
             "Content-Length": "\(data.count)",
-            "Access-Control-Allow-Origin": "*",
             "Cache-Control": "no-cache",
         ]
+        if allowCORS {
+            headers["Access-Control-Allow-Origin"] = "\(OfficialClientHost.scheme)://local"
+        }
         task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!)
         task.didReceive(data)
         task.didFinish()
@@ -484,6 +553,7 @@ private final class ConsoleHandler: NSObject, WKScriptMessageHandler {
     var sink: ((String) -> Void)?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard OfficialClientHost.isTrustedMainFrame(message.frameInfo) else { return }
         let line = "\(message.body)"
         hostLog.debug("\(line, privacy: .private)")
         sink?(line)
@@ -495,6 +565,7 @@ private final class StateHandler: NSObject, WKScriptMessageHandler {
     var sink: (([String: Any]) -> Void)?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard OfficialClientHost.isTrustedMainFrame(message.frameInfo) else { return }
         if let state = message.body as? [String: Any] { sink?(state) }
     }
 }

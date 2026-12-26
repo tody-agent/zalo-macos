@@ -158,17 +158,40 @@ enum CloudFiles {
         let fm = FileManager.default
         let folder = stagingRoot.appendingPathComponent(String(abs(file.lastPathComponent.hashValue), radix: 36), isDirectory: true)
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        var base = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        if base.isEmpty { base = "zcloud" }
-        if let ext, !ext.isEmpty, (base as NSString).pathExtension.lowercased() != ext.lowercased() { base += "." + ext }
+        var cleanedName = name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f }.map(String.init).joined()
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        cleanedName = (cleanedName as NSString).lastPathComponent
+        while cleanedName.hasPrefix(".") { cleanedName.removeFirst() }
+        var base = cleanedName.isEmpty ? "zcloud" : cleanedName
+        if let ext, !ext.isEmpty {
+            let safeExt = String(ext.unicodeScalars.filter {
+                ($0.value >= 0x30 && $0.value <= 0x39)
+                    || ($0.value >= 0x41 && $0.value <= 0x5A)
+                    || ($0.value >= 0x61 && $0.value <= 0x7A)
+                    || $0 == "-" || $0 == "_"
+            }.prefix(16).map(String.init).joined())
+            if !safeExt.isEmpty, (base as NSString).pathExtension.lowercased() != safeExt.lowercased() {
+                base += "." + safeExt
+            }
+        }
         let target = folder.appendingPathComponent(base)
-        if fm.fileExists(atPath: target.path) { return target }
+        let folderCanonical = ZaloPlatform.canonicalPath(folder.path)
+        let targetCanonical = ZaloPlatform.canonicalPath(target.path)
+        guard !folderCanonical.isEmpty, targetCanonical.hasPrefix(folderCanonical + "/") else { return nil }
+        if fm.fileExists(atPath: targetCanonical) { return URL(fileURLWithPath: targetCanonical) }
+        let temp = folder.appendingPathComponent(".\(UUID().uuidString).stage.part")
         do {
-            try fm.copyItem(at: file, to: target)
-            // Gatekeeper must vet anything opened from outside the app.
-            MediaLoader.applyQuarantine(to: target, origin: URL(string: "https://zcld.chat.zalo.me/")!)
-            return target
-        } catch { return nil }
+            try fm.copyItem(at: file, to: temp)
+            // Gatekeeper must vet anything opened from outside the app before final name appears.
+            MediaLoader.applyQuarantine(to: temp, origin: URL(string: "https://zcld.chat.zalo.me/")!)
+            try fm.moveItem(at: temp, to: URL(fileURLWithPath: targetCanonical))
+            return URL(fileURLWithPath: targetCanonical)
+        } catch {
+            try? fm.removeItem(at: temp)
+            return nil
+        }
     }
 
     /// Name + extension to use outside zCloud.

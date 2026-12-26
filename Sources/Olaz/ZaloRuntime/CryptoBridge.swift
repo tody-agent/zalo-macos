@@ -70,6 +70,9 @@ enum CryptoBridge {
     final class CipherSession {
         let encrypting: Bool
         let algorithm: String
+        let mode: CCMode?
+        let expectedKeyBytes: Int
+        let isGCM: Bool
         let key: Data
         let iv: Data
         var autoPadding = true
@@ -77,31 +80,51 @@ enum CryptoBridge {
         var buffered = Data()       // GCM: CryptoKit is one-shot
         var authTag: Data?
         var aad = Data()
+        private var hasUpdated = false
+        private var finalized = false
         /// Decrypt + PKCS#7: the last block is held back until final() so the padding
         /// can be validated strictly, as OpenSSL does (CommonCrypto is more lenient).
         private var heldBack = Data()
         private var stripsPadding: Bool { !encrypting && autoPadding && (algorithm.hasSuffix("-cbc") || algorithm.hasSuffix("-ecb")) }
 
+        static func parseAlgorithm(_ algorithm: String) throws -> (mode: CCMode?, keyBytes: Int, isGCM: Bool) {
+            switch algorithm {
+            case "aes-128-cbc": return (CCMode(kCCModeCBC), 16, false)
+            case "aes-192-cbc": return (CCMode(kCCModeCBC), 24, false)
+            case "aes-256-cbc": return (CCMode(kCCModeCBC), 32, false)
+            case "aes-128-ctr": return (CCMode(kCCModeCTR), 16, false)
+            case "aes-192-ctr": return (CCMode(kCCModeCTR), 24, false)
+            case "aes-256-ctr": return (CCMode(kCCModeCTR), 32, false)
+            case "aes-128-ecb": return (CCMode(kCCModeECB), 16, false)
+            case "aes-192-ecb": return (CCMode(kCCModeECB), 24, false)
+            case "aes-256-ecb": return (CCMode(kCCModeECB), 32, false)
+            case "aes-128-gcm": return (nil, 16, true)
+            case "aes-192-gcm": return (nil, 24, true)
+            case "aes-256-gcm": return (nil, 32, true)
+            default: throw CryptoError(message: "Unsupported cipher \(algorithm)")
+            }
+        }
+
         init(encrypting: Bool, algorithm: String, key: Data, iv: Data) throws {
+            let normalized = algorithm.lowercased()
+            let parsed = try Self.parseAlgorithm(normalized)
+            guard key.count == parsed.keyBytes else { throw CryptoError(message: "Invalid key length") }
+            if parsed.isGCM, iv.isEmpty { throw CryptoError(message: "Invalid initialization vector") }
             self.encrypting = encrypting
-            self.algorithm = algorithm.lowercased()
+            self.algorithm = normalized
+            self.mode = parsed.mode
+            self.expectedKeyBytes = parsed.keyBytes
+            self.isGCM = parsed.isGCM
             self.key = key
             self.iv = iv
-            if !isGCM { try makeCryptor() }
+            if !parsed.isGCM { try makeCryptor() }
         }
 
         deinit { if let cryptor { CCCryptorRelease(cryptor) } }
 
-        var isGCM: Bool { algorithm.hasSuffix("-gcm") }
-
         private func makeCryptor() throws {
-            let mode: CCMode
-            if algorithm.hasSuffix("-cbc") { mode = CCMode(kCCModeCBC) }
-            else if algorithm.hasSuffix("-ctr") { mode = CCMode(kCCModeCTR) }
-            else if algorithm.hasSuffix("-ecb") { mode = CCMode(kCCModeECB) }
-            else { throw CryptoError(message: "Unsupported cipher \(algorithm)") }
-            let expected = Int(algorithm.split(separator: "-")[1]).map { $0 / 8 } ?? key.count
-            guard key.count == expected else { throw CryptoError(message: "Invalid key length") }
+            guard let mode else { throw CryptoError(message: "Unsupported cipher \(algorithm)") }
+            guard key.count == expectedKeyBytes else { throw CryptoError(message: "Invalid key length") }
             if mode != CCMode(kCCModeECB), iv.count != kCCBlockSizeAES128 { throw CryptoError(message: "Invalid initialization vector") }
             let blockMode = mode == CCMode(kCCModeCBC) || mode == CCMode(kCCModeECB)
             let padding = blockMode && autoPadding && encrypting ? CCPadding(ccPKCS7Padding) : CCPadding(ccNoPadding)
@@ -120,8 +143,9 @@ enum CryptoBridge {
         }
 
         func setAutoPadding(_ on: Bool) throws {
+            guard !hasUpdated, !finalized else { throw CryptoError(message: "Invalid state for setAutoPadding") }
             autoPadding = on
-            if !isGCM, let cryptor {
+            if !isGCM, mode == CCMode(kCCModeCBC) || mode == CCMode(kCCModeECB), let cryptor {
                 CCCryptorRelease(cryptor)
                 self.cryptor = nil
                 try makeCryptor()
@@ -129,6 +153,8 @@ enum CryptoBridge {
         }
 
         func update(_ input: Data) throws -> Data {
+            guard !finalized else { throw CryptoError(message: "Invalid state") }
+            hasUpdated = true
             if isGCM { buffered.append(input); return Data() }
             guard let cryptor else { return Data() }
             var out = Data(count: CCCryptorGetOutputLength(cryptor, input.count, false))
@@ -148,6 +174,12 @@ enum CryptoBridge {
         }
 
         func final() throws -> Data {
+            guard !finalized else { throw CryptoError(message: "Invalid state") }
+            finalized = true
+            defer {
+                buffered.removeAll()
+                heldBack.removeAll()
+            }
             if isGCM { return try finishGCM() }
             guard let cryptor else { return Data() }
             var out = Data(count: CCCryptorGetOutputLength(cryptor, 0, true))

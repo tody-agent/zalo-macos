@@ -205,7 +205,8 @@ enum FileManagerBridge {
         // Viewer key: <userData>/z_u.txt; must reject when missing.
         bridge.async("$zFileManager.getViewerkey") { args in
             let file = path(args.string(0), "z_u.txt")
-            guard let data = fm.contents(atPath: file) else {
+            guard let safe = platform.canonicalReadablePath(file),
+                  let data = fm.contents(atPath: safe) else {
                 throw ZaloBridge.BridgeError(message: "z_u.txt not found")
             }
             return String(decoding: data, as: UTF8.self)
@@ -217,34 +218,73 @@ enum FileManagerBridge {
 
         // Client-side log files (zlog / QoS / action log). Kept local; never uploaded by us.
         let logDir = platform.userData.appendingPathComponent("cal")
-        func logURL(_ name: String) -> URL { logDir.appendingPathComponent((name as NSString).lastPathComponent) }
-        bridge.async("$zFileManager.writeZLog") { args in
+        let maxLogReadBytes: Int64 = 16 * 1024 * 1024
+        func ensureSafeLogDir() throws {
             try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
-            let url = logURL(args.string(0) ?? "z.log")
+            var st = Darwin.stat()
+            if lstat(logDir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                throw FileSystemBridge.FSError(code: "EACCES", path: logDir.path)
+            }
+        }
+        func safeLogURL(_ raw: String) throws -> URL {
+            let base = (raw as NSString).lastPathComponent.replacingOccurrences(of: "\0", with: "")
+            guard !base.isEmpty, base != ".", base != ".." else {
+                throw FileSystemBridge.FSError(code: "EACCES", path: raw)
+            }
+            guard let safe = platform.canonicalWritableItemPath(logDir.appendingPathComponent(base).path) else {
+                throw FileSystemBridge.FSError(code: "EACCES", path: raw)
+            }
+            return URL(fileURLWithPath: safe)
+        }
+        func appendLogSafe(at url: URL, data: Data) throws {
+            let fd = Darwin.open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw FileSystemBridge.FSError(code: "EACCES", path: url.path) }
+            defer { Darwin.close(fd) }
+            var st = Darwin.stat()
+            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1 else {
+                throw FileSystemBridge.FSError(code: "EACCES", path: url.path)
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.write(contentsOf: data)
+        }
+        func requireRegularReadable(_ raw: String) throws -> String {
+            guard let safe = platform.canonicalReadablePath(raw) else {
+                throw FileSystemBridge.FSError(code: "EACCES", path: raw)
+            }
+            var st = Darwin.stat()
+            guard lstat(safe, &st) == 0 else { throw FileSystemBridge.FSError(code: "ENOENT", path: raw) }
+            guard (st.st_mode & S_IFMT) == S_IFREG else { throw FileSystemBridge.FSError(code: "EACCES", path: raw) }
+            return safe
+        }
+        bridge.async("$zFileManager.writeZLog") { args in
+            try ensureSafeLogDir()
+            let url = try safeLogURL(args.string(0) ?? "z.log")
             let data = args.data(1) ?? Data()
             let overwrite = (args.dict(2)?["overwrite"] as? NSNumber)?.boolValue ?? false
             if overwrite || !fm.fileExists(atPath: url.path) {
                 try data.write(to: url, options: .atomic)
             } else {
-                let handle = try FileHandle(forWritingTo: url)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
+                try appendLogSafe(at: url, data: data)
             }
             return nil
         }
         bridge.async("$zFileManager.writeZLogBetween") { args in
-            try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
-            let url = logURL(args.string(0) ?? "z.log")
-            if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: args.data(1) ?? Data())
+            try ensureSafeLogDir()
+            let url = try safeLogURL(args.string(0) ?? "z.log")
+            try appendLogSafe(at: url, data: args.data(1) ?? Data())
             return nil
         }
         bridge.async("$zFileManager.readZLog") { args in
-            fm.contents(atPath: logURL(args.string(0) ?? "").path).map { String(decoding: $0, as: UTF8.self) }
+            guard let url = try? safeLogURL(args.string(0) ?? "") else { return nil }
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+            guard fd >= 0 else { return nil }
+            defer { Darwin.close(fd) }
+            var st = Darwin.stat()
+            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1,
+                  st.st_size >= 0, st.st_size <= maxLogReadBytes else { return nil }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            guard let data = try? handle.read(upToCount: Int(maxLogReadBytes)) else { return nil }
+            return String(decoding: data, as: UTF8.self)
         }
         bridge.async("$zFileManager.scandirLog") { _ in (try? fm.contentsOfDirectory(atPath: logDir.path)) ?? [] }
         bridge.async("$zFileManager.getExtraLogFiles") { _ in [String]() }
@@ -260,28 +300,40 @@ enum FileManagerBridge {
             throw ZaloBridge.BridgeError(message: "ENOENT: install source")
         }
 
-        // File access for attachments the user picked (paths come from open panels).
+        // File access for attachments the user picked or files inside allowed data/cache directories.
         bridge.async("$zFileManager.getFileArrayBuffer") { args in
-            guard let data = fm.contents(atPath: args.string(0) ?? "") else {
+            let safe = try requireRegularReadable(args.string(0) ?? "")
+            guard let data = fm.contents(atPath: safe) else {
                 throw FileSystemBridge.FSError(code: "ENOENT", path: args.string(0) ?? "")
             }
             return CryptoBridge.ArrayBufferValue(data: data)
         }
         bridge.async("$zFileManager.readFileAsync") { args in
-            guard let data = fm.contents(atPath: args.string(0) ?? "") else {
+            let safe = try requireRegularReadable(args.string(0) ?? "")
+            guard let data = fm.contents(atPath: safe) else {
                 throw FileSystemBridge.FSError(code: "ENOENT", path: args.string(0) ?? "")
             }
             return args.string(1) == nil ? data : String(decoding: data, as: UTF8.self)
         }
         bridge.async("$zFileManager.svcStatAsync") { args in
-            let attrs = try fm.attributesOfItem(atPath: args.string(0) ?? "")
+            let raw = args.string(0) ?? ""
+            guard let safe = platform.canonicalReadablePath(raw) else {
+                throw FileSystemBridge.FSError(code: "EACCES", path: raw)
+            }
+            let attrs = try fm.attributesOfItem(atPath: safe)
             return ["size": (attrs[.size] as? NSNumber)?.intValue ?? 0]
         }
         bridge.async("$zFileManager.writeBufferToPath") { args in
             let target = args.string(0) ?? ""
-            guard platform.isWritable(target) else { throw FileSystemBridge.FSError(code: "EACCES", path: target) }
-            try fm.createDirectory(atPath: (target as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try (args.data(1) ?? Data()).write(to: URL(fileURLWithPath: target), options: .atomic)
+            guard let safe = platform.canonicalWritableItemPath(target) else {
+                throw FileSystemBridge.FSError(code: "EACCES", path: target)
+            }
+            let url = URL(fileURLWithPath: safe)
+            try fm.createDirectory(atPath: (safe as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try (args.data(1) ?? Data()).write(to: url, options: .atomic)
+            if CloudFiles.mayExecute(url, displayName: url.lastPathComponent) {
+                MediaLoader.applyQuarantine(to: url, origin: URL(string: "https://chat.zalo.me/")!)
+            }
             return true
         }
     }

@@ -21,6 +21,9 @@ final class ZaloPlatform {
     let identity: ClientIdentity
     let userData: URL
     let fileManager = FileManager.default
+    private let pinnedWritableRoots: [String]
+    private let pinnedReadableRoots: [String]
+    private var authorizedPickedFiles: Set<String> = []
 
     init(appVersion: String,
          clientVersion: String = ClientFingerprint.defaultClientVersion,
@@ -28,7 +31,17 @@ final class ZaloPlatform {
         self.appVersion = appVersion
         self.identity = ClientIdentity(clientType: ClientFingerprint.clientType, clientVersion: clientVersion)
         self.userData = userData
+        let tempDir = fileManager.temporaryDirectory.appendingPathComponent("Olaz", isDirectory: true)
         try? fileManager.createDirectory(at: userData, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let downloads = fileManager.urls(for: .downloadsDirectory, in: .userDomainMask)[0].path
+        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Olaz", isDirectory: true).path
+        let legacy = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SwiftZalo/ZaloData", isDirectory: true).path
+        let writable = [userData.path, tempDir.path, downloads].map(Self.canonicalPath).filter { !$0.isEmpty && $0 != "/" }
+        self.pinnedWritableRoots = writable
+        self.pinnedReadableRoots = writable + [caches, legacy].map(Self.canonicalPath).filter { !$0.isEmpty && $0 != "/" }
     }
 
     nonisolated static var defaultUserData: URL {
@@ -74,7 +87,13 @@ final class ZaloPlatform {
     // MARK: electron-store files (<userData>/<name>.json)
 
     func storeURL(_ name: String) -> URL {
-        let safe = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+        var safe = name
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+        while safe.hasPrefix(".") { safe.removeFirst() }
+        if safe.isEmpty { safe = "config" }
         return userData.appendingPathComponent("\(safe).json")
     }
 
@@ -89,24 +108,73 @@ final class ZaloPlatform {
         try data.write(to: storeURL(name), options: .atomic)
     }
 
-    /// The renderer may only touch files inside our data/temp directories
-    /// (plus reads of files the user explicitly picked, which arrive as absolute paths).
-    func isWritable(_ path: String) -> Bool {
-        // Symlinks are resolved on both sides first: a link inside an allowed folder must not lead out of it.
-        // (The longest existing ancestor is resolved; components that do not exist yet cannot be links.)
-        func canonical(_ path: String) -> String {
-            var url = URL(fileURLWithPath: path).standardizedFileURL
-            var rest: [String] = []
-            while url.path != "/", !FileManager.default.fileExists(atPath: url.path) {
-                rest.insert(url.lastPathComponent, at: 0)
-                url = url.deletingLastPathComponent()
+    // MARK: Path confinement
+
+    /// Resolves symlinks left-to-right before applying any subsequent `..` segment, including dangling symlinks.
+    /// Returns "" for empty, NUL-containing, relative, or symlink-loop paths.
+    nonisolated static func canonicalPath(_ path: String) -> String {
+        guard !path.isEmpty, path.hasPrefix("/"), !path.contains("\0") else { return "" }
+        let fm = FileManager.default
+        var queue = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var resolved: [String] = []
+        var bounces = 0
+        var index = 0
+        while index < queue.count {
+            let segment = queue[index]
+            index += 1
+            if segment.isEmpty || segment == "." { continue }
+            if segment == ".." {
+                if !resolved.isEmpty { resolved.removeLast() }
+                continue
             }
-            var resolved = url.resolvingSymlinksInPath()
-            for part in rest { resolved.appendPathComponent(part) }
-            return resolved.standardizedFileURL.path
+            let candidate = "/" + (resolved + [segment]).joined(separator: "/")
+            var info = Darwin.stat()
+            if lstat(candidate, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK {
+                bounces += 1
+                guard bounces <= 32, let target = try? fm.destinationOfSymbolicLink(atPath: candidate) else { return "" }
+                guard !target.contains("\0") else { return "" }
+                let targetParts = target.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                if target.hasPrefix("/") { resolved.removeAll() }
+                queue = targetParts + Array(queue[index...])
+                index = 0
+                continue
+            }
+            resolved.append(segment)
         }
-        let resolved = canonical(path)
-        // Zalo saves received files under the user's Downloads folder by default.
-        return [userData.path, self.path("temp"), self.path("downloads")].map(canonical).contains { resolved == $0 || resolved.hasPrefix($0 + "/") }
+        return "/" + resolved.joined(separator: "/")
+    }
+
+    func authorizePickedFiles(_ urls: [URL]) {
+        for url in urls where url.isFileURL {
+            let canonical = Self.canonicalPath(url.path)
+            if !canonical.isEmpty, canonical != "/" {
+                authorizedPickedFiles.insert(canonical)
+            }
+        }
+    }
+
+    /// True if `path` is one of the writable roots or resides inside one (used by save-directory checks).
+    func isWritable(_ path: String) -> Bool {
+        let resolved = Self.canonicalPath(path)
+        guard !resolved.isEmpty else { return false }
+        return pinnedWritableRoots.contains { resolved == $0 || resolved.hasPrefix($0 + "/") }
+    }
+
+    /// Canonical path strictly *inside* a writable root (never the root directory itself).
+    func canonicalWritableItemPath(_ path: String) -> String? {
+        let resolved = Self.canonicalPath(path)
+        guard !resolved.isEmpty, pinnedWritableRoots.contains(where: { resolved.hasPrefix($0 + "/") }) else { return nil }
+        return resolved
+    }
+
+    /// Canonical path inside a readable root or explicitly picked by the user.
+    func canonicalReadablePath(_ path: String) -> String? {
+        let resolved = Self.canonicalPath(path)
+        guard !resolved.isEmpty else { return nil }
+        if authorizedPickedFiles.contains(resolved)
+            || pinnedReadableRoots.contains(where: { resolved == $0 || resolved.hasPrefix($0 + "/") }) {
+            return resolved
+        }
+        return nil
     }
 }

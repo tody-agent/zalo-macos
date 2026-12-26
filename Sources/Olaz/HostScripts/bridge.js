@@ -8,6 +8,10 @@
   'use strict';
   if (window.__zaloBridge) return;
   const spec = window.__zaloBridgeSpec || { members: {}, values: {}, globals: [] };
+  const syncToken = spec.syncToken || '';
+  try { delete spec.syncToken; } catch {}
+  const NativeXHR = window.__zaloNativeXHR || (typeof XMLHttpRequest !== 'undefined' ? XMLHttpRequest : null);
+  try { delete window.__zaloNativeXHR; } catch {}
   const post = (msg) => window.webkit.messageHandlers.zbridge.postMessage(msg);
   const log = (...a) => { try { window.webkit.messageHandlers.zlog.postMessage(a.map(String).join(' ').slice(0, 500)); } catch {} };
 
@@ -55,9 +59,11 @@
     return undefined;
   }
   function callSync(path, args) {
-    const xhr = new (window.__zaloNativeXHR || XMLHttpRequest)();
+    const xhr = new NativeXHR();
     xhr.open('POST', 'zalo-app://local/__olaz/bridge-sync', false);
-    xhr.send(JSON.stringify({ path, args: encode(args) }));
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    if (syncToken) xhr.setRequestHeader('X-Olaz-Bridge-Token', syncToken);
+    xhr.send(JSON.stringify({ token: syncToken, path, args: encode(args) }));
     const res = JSON.parse(xhr.responseText || '{}');
     if (res.error) throw toError(res.error);
     return decode(res.value);
@@ -89,9 +95,11 @@
     invoke: (channel, args) => post({ kind: 'invoke', channel, args: encode(args) }).then(decode, (e) => { throw toError(e); }),
     send: (channel, args) => { post({ kind: 'send', channel, args: encode(args) }); },
     sendSync(channel, args) {
-      const xhr = new (window.__zaloNativeXHR || XMLHttpRequest)();
+      const xhr = new NativeXHR();
       xhr.open('POST', 'zalo-app://local/__olaz/bridge-sync', false);
-      xhr.send(JSON.stringify({ channel, args: encode(args) }));
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      if (syncToken) xhr.setRequestHeader('X-Olaz-Bridge-Token', syncToken);
+      xhr.send(JSON.stringify({ token: syncToken, channel, args: encode(args) }));
       const res = JSON.parse(xhr.responseText || '{}');
       if (res.error) throw toError(res.error);
       return decode(res.value);

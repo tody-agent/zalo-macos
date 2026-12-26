@@ -211,8 +211,9 @@ final class DownloadManager {
               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http", url.host != nil else {
             return Outcome(failure: .invalidURL)
         }
-        guard let destination = Self.destination(saveDir: options["saveDir"] as? String, fileName: data["fileName"] as? String),
-              platform.isWritable(destination.deletingLastPathComponent().path) else { return Outcome(failure: .saveDirInvalid) }
+        guard let rawDest = Self.destination(saveDir: options["saveDir"] as? String, fileName: data["fileName"] as? String),
+              let safeDestPath = platform.canonicalWritableItemPath(rawDest.path) else { return Outcome(failure: .saveDirInvalid) }
+        let destination = URL(fileURLWithPath: safeDestPath)
         let manual = (options["srcAction"] as? String) == "Manual"
         let headers = Self.requestHeaders(request)
         let secure = SecureStream.parse(request["secure"])

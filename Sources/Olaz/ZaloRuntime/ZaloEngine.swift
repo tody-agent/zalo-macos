@@ -235,6 +235,7 @@ final class ZaloEngine {
         let host = OfficialClientHost(install: install, userAgent: ua) { bridge in
             BridgeImplementation.install(on: bridge, platform: platform, mainProcess: mainProcess)
         }
+        host.platform = platform
         mainProcess.host = host
         mainProcess.onEvent = { [weak self] event in self?.handle(event) }
         installCallHooks(mainProcess)
@@ -424,13 +425,16 @@ final class ZaloEngine {
     /// The QR login long-polls (`qr-id.zaloapp.com/polling/qr/*`) pass through
     /// Swift's proxy; the official client handles them, we just mirror progress.
     private func observe(url: URL, status: Int, body: Data) {
-        if url.path().hasSuffix("/api/session/kickout-info") {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host()?.lowercased(),
+              ZaloMainProcess.isZaloDomain(host) else { return }
+        if url.path() == "/api/session/kickout-info" {
             // The server signed this session out — Zalo allows one desktop (PC) session per account.
             EngineLog.shared.write("session kicked by server")
             signOutNotice = "Tài khoản của bạn vừa đăng nhập trên một Zalo PC khác, nên phiên này đã bị đăng xuất. Zalo chỉ cho phép một phiên máy tính cho mỗi tài khoản."
             return
         }
-        guard url.host()?.hasPrefix("qr-id.") == true, case .login(var login) = phase else { return }
+        guard host.hasPrefix("qr-id."), case .login(var login) = phase else { return }
         guard status == 200, let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return }
         let data = json["data"] as? [String: Any] ?? json
         let code = (json["error_code"] as? NSNumber)?.intValue ?? 0
@@ -441,7 +445,10 @@ final class ZaloEngine {
         // must not be shown as a failure.
         if code == Self.secondQRRequiredCode { return }
         if let name = data["display_name"] as? String, !name.isEmpty {
-            login.step = .waitingConfirm(name: name, avatar: (data["avatar"] as? String).flatMap(URL.init(string:)))
+            let avatar = (data["avatar"] as? String).flatMap(URL.init(string:)).flatMap {
+                $0.scheme?.lowercased() == "https" ? $0 : nil
+            }
+            login.step = .waitingConfirm(name: name, avatar: avatar)
             phase = .login(login)
         } else if code != 0, let message = json["error_message"] as? String, !message.isEmpty {
             login.step = .failed(message)

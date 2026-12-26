@@ -153,6 +153,9 @@ extension ZaloEngine {
             let script = "const c = window.__zaloChat; if (!c || !c.resolveMedia) return {state: 'unavailable', reason: 'missing'}; return await c.resolveMedia(...\(json));"
             let result = await host.evaluate(script)
             var resolution = MediaResolution(json: result)
+            if case .file(let file) = resolution, !MediaLoader.isAllowedLocalFile(file) {
+                resolution = .unavailable
+            }
             // The Zalo Cloud fallback for a dead video thumbnail link saves the video itself at the thumbnail path.
             if kind == .videoThumb, case .file(let file) = resolution, VideoPoster.isVideo(file) {
                 resolution = await VideoPoster.poster(for: file).map(MediaResolution.file) ?? .unavailable

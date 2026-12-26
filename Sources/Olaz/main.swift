@@ -1,5 +1,6 @@
 import AppKit
 
+#if DEBUG
 // `Olaz --engine-probe [login|main] [seconds]` runs the runtime harness;
 // otherwise the SwiftUI app starts.
 if CommandLine.arguments.contains("--engine-probe") {
@@ -11,3 +12,7 @@ if CommandLine.arguments.contains("--engine-probe") {
     MainActor.assumeIsolated { LegacyMigration.runIfNeeded() }
     OlazApp.main()
 }
+#else
+MainActor.assumeIsolated { LegacyMigration.runIfNeeded() }
+OlazApp.main()
+#endif

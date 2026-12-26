@@ -151,6 +151,7 @@ final class ZaloMainProcess {
             guard let self else { return }
             BridgeImplementation.install(on: bridge, platform: platform, mainProcess: self)
         }
+        worker.platform = platform
         let log = EngineLog.shared
         worker.onConsole = { line in
             // Same policy as the main window: official log/info lines can carry payloads.
@@ -326,8 +327,10 @@ final class ZaloMainProcess {
             return nil
         }
         bridge.handle("_electron_set-cookie") { args in
-            guard let name = args.string(0), let value = args.string(1) else { return nil }
-            let domain = args.string(3) ?? URL(string: args.string(2) ?? "")?.host() ?? "zalo.me"
+            guard let name = args.string(0), let value = args.string(1),
+                  name.lowercased() != "zpw_sek" else { return nil }
+            let domain = (args.string(3) ?? URL(string: args.string(2) ?? "")?.host() ?? "zalo.me").lowercased()
+            guard Self.isZaloDomain(domain) else { return nil }
             Self.setCookie(name: name, value: value, domain: domain, days: 365, httpOnly: false)
             return nil
         }
@@ -451,10 +454,15 @@ final class ZaloMainProcess {
         bridge.handle("__shell__") { args in
             let path = args.string(1) ?? ""
             switch args.string(0) {
-            case "showItemInFolder": NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-            default: return NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            case "showItemInFolder":
+                guard let safe = platform.canonicalReadablePath(path),
+                      FileManager.default.fileExists(atPath: safe) else { return false }
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: safe)])
+                return true
+            default:
+                mainLog.notice("blocked renderer __shell__ open")
+                return false
             }
-            return true
         }
         bridge.handle("__child_process__") { _ in
             throw ZaloBridge.BridgeError(message: "EPERM: child_process is not available")
@@ -534,20 +542,27 @@ final class ZaloMainProcess {
     }
 
     static func isZaloDomain(_ domain: String) -> Bool {
-        let d = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
-        return ["zalo.me", "zaloapp.com", "zadn.vn", "zdn.vn", "zing.vn"].contains { d == $0 || d.hasSuffix("." + $0) }
+        let lower = domain.lowercased()
+        let d = lower.hasPrefix(".") ? String(lower.dropFirst()) : lower
+        return ["zalo.me", "zalo.vn", "zaloapp.com", "zadn.vn", "zdn.vn", "zing.vn", "zingcdn.me"].contains {
+            d == $0 || d.hasSuffix("." + $0)
+        }
     }
 }
 
 // MARK: - zsafe-storage (main `tGN0`, spec §2.1)
 
-/// String vault backed by electron-store `zsafe-storage`: values at `zsskd.<key>`,
-/// AES-256-CBC with main's fixed key/IV (cipher version `zsskv = "2"`).
+/// String vault backed by electron-store `zsafe-storage`: values at `zsskd.<key>`.
+/// New values are sealed with AES-256-GCM under a per-install random Keychain key (`v1:` prefix,
+/// `zsskv = "1"`). Unprefixed legacy AES-256-CBC values (`zsskv = "2"`) remain readable for migration.
 @MainActor
 struct SafeStorage {
     let platform: ZaloPlatform
-    private static let key = Data("d9c07b9de9915af401607d3f360211ac".utf8)
-    private static let iv = Data([155, 72, 37, 195, 9, 217, 80, 42, 145, 102, 171, 75, 214, 176, 134, 18])
+    var masterKeyOverride: Data? = nil
+    private static let keychainAccount = "zsafestorage.master"
+    private static var ephemeralFallbackKey: Data?
+    private static let legacyKey = Data("d9c07b9de9915af401607d3f360211ac".utf8)
+    private static let legacyIV = Data([155, 72, 37, 195, 9, 217, 80, 42, 145, 102, 171, 75, 214, 176, 134, 18])
 
     func execute(_ method: String, _ args: [Any]) throws -> Any? {
         switch method {
@@ -564,7 +579,7 @@ struct SafeStorage {
             var values = store["zsskd"] as? [String: Any] ?? [:]
             if let value = args.string(1) { values[key] = try encrypt(value) } else { values.removeValue(forKey: key) }
             store["zsskd"] = values
-            store["zsskv"] = "2"
+            store["zsskv"] = "1"
             try platform.writeStore("zsafe-storage", store)
             return nil
         default:
@@ -572,12 +587,55 @@ struct SafeStorage {
         }
     }
 
+    private func masterKey(create: Bool) throws -> Data {
+        if let masterKeyOverride { return masterKeyOverride }
+        switch Keychain.read(account: Self.keychainAccount) {
+        case .found(let existing):
+            return existing
+        case .notFound:
+            guard create else { throw ZaloBridge.BridgeError(message: "zsafestorage: missing key") }
+            var fresh = Data(count: 32)
+            _ = fresh.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
+            do {
+                try Keychain.write(account: Self.keychainAccount, data: fresh)
+                return fresh
+            } catch {
+                mainLog.error("zsafestorage: keychain write failed, using ephemeral key")
+                if let fallback = Self.ephemeralFallbackKey { return fallback }
+                Self.ephemeralFallbackKey = fresh
+                return fresh
+            }
+        case .failed(let status):
+            if create {
+                mainLog.error("zsafestorage: keychain read failed (\(status)), using ephemeral key")
+                if let fallback = Self.ephemeralFallbackKey { return fallback }
+                var fresh = Data(count: 32)
+                _ = fresh.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
+                Self.ephemeralFallbackKey = fresh
+                return fresh
+            }
+            if let fallback = Self.ephemeralFallbackKey { return fallback }
+            throw ZaloBridge.BridgeError(message: "Keychain read failed (\(status))")
+        }
+    }
+
     private func encrypt(_ plain: String) throws -> String {
-        try AESCBC.crypt(Data(plain.utf8), key: Self.key, iv: Self.iv, encrypt: true).base64EncodedString()
+        let key = try masterKey(create: true)
+        let sealed = try AES.GCM.seal(Data(plain.utf8), using: SymmetricKey(data: key))
+        guard let combined = sealed.combined else { throw ZaloBridge.BridgeError(message: "zsafestorage: seal failed") }
+        return "v1:" + combined.base64EncodedString()
     }
 
     private func decrypt(_ sealed: String) throws -> String {
-        let data = try AESCBC.crypt(Data(base64Encoded: sealed) ?? Data(), key: Self.key, iv: Self.iv, encrypt: false)
+        if sealed.hasPrefix("v1:") {
+            let b64 = String(sealed.dropFirst(3))
+            guard let combined = Data(base64Encoded: b64) else { throw ZaloBridge.BridgeError(message: "bad decrypt") }
+            let key = try masterKey(create: false)
+            let box = try AES.GCM.SealedBox(combined: combined)
+            let plain = try AES.GCM.open(box, using: SymmetricKey(data: key))
+            return String(decoding: plain, as: UTF8.self)
+        }
+        let data = try AESCBC.crypt(Data(base64Encoded: sealed) ?? Data(), key: Self.legacyKey, iv: Self.legacyIV, encrypt: false)
         return String(decoding: data, as: UTF8.self)
     }
 }

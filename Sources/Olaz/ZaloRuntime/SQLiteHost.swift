@@ -38,6 +38,7 @@ final class SQLiteHost: @unchecked Sendable {
         let db: OpaquePointer
         let queue: DispatchQueue
         var sessional: Bool
+        var closed = false
         init(db: OpaquePointer, name: String, sessional: Bool) {
             self.db = db
             self.sessional = sessional
@@ -78,6 +79,23 @@ final class SQLiteHost: @unchecked Sendable {
         fullname.split(separator: "/").map(String.init).filter { $0 != "." && $0 != ".." && !$0.isEmpty }.joined(separator: "/")
     }
 
+    private func validatedFileURL(_ fullname: String) throws -> URL {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = fileURL(fullname)
+        let rootCanonical = ZaloPlatform.canonicalPath(root.path)
+        let targetCanonical = ZaloPlatform.canonicalPath(url.path)
+        guard !rootCanonical.isEmpty, targetCanonical.hasPrefix(rootCanonical + "/") else {
+            throw SQLiteError(errno: SQLITE_CANTOPEN, code: "SQLITE_CANTOPEN", detail: "Database path outside root")
+        }
+        var st = Darwin.stat()
+        if lstat(url.path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink <= 1 else {
+                throw SQLiteError(errno: SQLITE_CANTOPEN, code: "SQLITE_CANTOPEN", detail: "Database path is not a regular single-link file")
+            }
+        }
+        return URL(fileURLWithPath: targetCanonical)
+    }
+
     // MARK: Open / close
 
     /// Opens (creating) the database and returns its `PRAGMA user_version`. `requestedVersion` nil = whatever the file
@@ -86,7 +104,6 @@ final class SQLiteHost: @unchecked Sendable {
     /// during that time waits and gets `migrate: false`.
     func open(_ fullname: String, requestedVersion: Int?, sessional: Bool) async throws -> (userVersion: Int, migrate: Bool) {
         let name = sanitized(fullname)
-        let connection = try connect(name, sessional: sessional)
         while true {
             let pending: Migration? = lock.withLock { migrations[name] }
             guard let pending else { break }
@@ -94,6 +111,7 @@ final class SQLiteHost: @unchecked Sendable {
                 lock.withLock { pending.waiters.append(continuation) }
             }
         }
+        let connection = try connect(name, sessional: sessional)
         let current = try await onQueue(connection) { c in try Self.userVersion(c.db) }
         var requested = requestedVersion ?? current
         requested = max(requested, 1)
@@ -117,7 +135,10 @@ final class SQLiteHost: @unchecked Sendable {
         guard let connection = lock.withLock({ connections.removeValue(forKey: name) }) else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             connection.queue.async {
-                sqlite3_close_v2(connection.db)
+                if !connection.closed {
+                    connection.closed = true
+                    sqlite3_close_v2(connection.db)
+                }
                 continuation.resume()
             }
         }
@@ -134,7 +155,7 @@ final class SQLiteHost: @unchecked Sendable {
     /// Closes and removes the database and its WAL / shm files.
     func delete(_ fullname: String) async {
         await close(fullname)
-        let url = fileURL(fullname)
+        guard let url = try? validatedFileURL(fullname) else { return }
         let fm = FileManager.default
         for suffix in ["", "-shm", "-wal"] {
             try? fm.removeItem(atPath: url.path + suffix)
@@ -166,7 +187,7 @@ final class SQLiteHost: @unchecked Sendable {
             lock.withLock { existing.sessional = existing.sessional || sessional }
             return existing
         }
-        let url = fileURL(name)
+        let url = try validatedFileURL(name)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_FULLMUTEX
@@ -183,6 +204,19 @@ final class SQLiteHost: @unchecked Sendable {
             sqlite3_close_v2(db)
             throw error
         }
+        sqlite3_set_authorizer(db, { _, action, arg1, _, _, _ in
+            if action == SQLITE_ATTACH || action == SQLITE_DETACH {
+                return SQLITE_DENY
+            }
+            if action == SQLITE_PRAGMA, let cName = arg1 {
+                let pragma = String(cString: cName).lowercased()
+                if pragma == "writable_schema" || pragma == "trusted_schema"
+                    || pragma == "temp_store_directory" || pragma == "data_store_directory" {
+                    return SQLITE_DENY
+                }
+            }
+            return SQLITE_OK
+        }, nil)
         let connection = Connection(db: db, name: name, sessional: sessional)
         return lock.withLock {
             if let raced = connections[name] {
@@ -303,6 +337,10 @@ final class SQLiteHost: @unchecked Sendable {
     private func onQueue<T: Sendable>(_ connection: Connection, _ body: @escaping @Sendable (Connection) throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             connection.queue.async {
+                if connection.closed {
+                    continuation.resume(throwing: SQLiteError(errno: SQLITE_MISUSE, code: "SQLITE_MISUSE", detail: "Database is closed"))
+                    return
+                }
                 do { continuation.resume(returning: try body(connection)) } catch { continuation.resume(throwing: error) }
             }
         }

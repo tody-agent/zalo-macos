@@ -95,6 +95,10 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
         didReceive message: WKScriptMessage,
         replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
+        guard OfficialClientHost.isTrustedMainFrame(message.frameInfo) else {
+            replyHandler(nil, "untrusted frame")
+            return
+        }
         guard let body = message.body as? [String: Any], let op = body["op"] as? String else {
             replyHandler(nil, "bad message")
             return
@@ -116,11 +120,55 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
+    // MARK: Destination validation
+
+    private nonisolated static func isBlockedIPv4(_ ip: UInt32) -> Bool {
+        if (ip & 0xFF00_0000) == 0x0000_0000 { return true } // 0.0.0.0/8
+        if (ip & 0xFF00_0000) == 0x0A00_0000 { return true } // 10.0.0.0/8
+        if (ip & 0xFFC0_0000) == 0x6440_0000 { return true } // 100.64.0.0/10
+        if (ip & 0xFF00_0000) == 0x7F00_0000 { return true } // 127.0.0.0/8
+        if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true } // 169.254.0.0/16
+        if (ip & 0xFFF0_0000) == 0xAC10_0000 { return true } // 172.16.0.0/12
+        if (ip & 0xFFFF_0000) == 0xC0A8_0000 { return true } // 192.168.0.0/16
+        if ip >= 0xE000_0000 { return true }                 // multicast / reserved
+        return false
+    }
+
+    nonisolated static func isBlockedDestination(_ url: URL) -> Bool {
+        guard var host = url.host()?.lowercased(), !host.isEmpty else { return true }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zone = host.firstIndex(of: "%") { host = String(host[..<zone]) }
+        if host.isEmpty { return true }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") { return true }
+        var addr4 = in_addr()
+        if inet_aton(host, &addr4) == 1 {
+            return isBlockedIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let b = withUnsafeBytes(of: addr6) { Array($0) }
+            if b.allSatisfy({ $0 == 0 }) { return true }                                       // ::
+            if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 { return true }                 // ::1
+            if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }                           // fe80::/10
+            if (b[0] & 0xFE) == 0xFC { return true }                                           // fc00::/7
+            if b[0] == 0xFF { return true }                                                    // ff00::/8
+            if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {           // ::ffff:0:0/96
+                let mapped = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
+                return isBlockedIPv4(mapped)
+            }
+        }
+        return false
+    }
+
     // MARK: HTTP
 
     private func performHTTP(_ body: [String: Any]) async -> [String: Any] {
-        guard let urlString = body["url"] as? String, let url = URL(string: urlString) else {
-            return ["error": "bad url"]
+        guard let urlString = body["url"] as? String, let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              !Self.isBlockedDestination(url) else {
+            return ["error": "blocked url"]
         }
         var request = URLRequest(url: url)
         request.httpMethod = body["method"] as? String ?? "GET"
@@ -159,18 +207,21 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
         do {
             let (data, response) = try await session.data(for: request)
             let http = response as? HTTPURLResponse
+            let finalURL = response.url ?? url
             var headers: [String: String] = [:]
             for (k, v) in http?.allHeaderFields ?? [:] {
-                headers[String(describing: k).lowercased()] = String(describing: v)
+                let lower = String(describing: k).lowercased()
+                if lower == "set-cookie" || lower == "set-cookie2" { continue }
+                headers[lower] = String(describing: v)
             }
             let status = http?.statusCode ?? 200
-            onRequestCompleted?(request.httpMethod ?? "GET", url, status)
-            responseObserver?(url, status, data)
+            onRequestCompleted?(request.httpMethod ?? "GET", finalURL, status)
+            responseObserver?(finalURL, status, data)
             return [
                 "status": status,
                 "statusText": HTTPURLResponse.localizedString(forStatusCode: status),
                 "headers": headers,
-                "url": response.url?.absoluteString ?? urlString,
+                "url": finalURL.absoluteString,
                 "body": data.base64EncodedString(),
             ]
         } catch let error as URLError {
@@ -207,20 +258,23 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
         helperRequest.headers = headers
 
         let response = try await FingerprintProxy.shared.perform(helperRequest)
-        Self.storeCookies(from: response.head.headers, url: url)
+        let finalURL = (!response.head.url.isEmpty ? URL(string: response.head.url) : nil) ?? url
+        Self.storeCookies(from: response.head.headers, url: finalURL)
         var responseHeaders: [String: String] = [:]
         for (name, value) in response.head.headers {
-            responseHeaders[name.lowercased()] = value
+            let lower = name.lowercased()
+            if lower == "set-cookie" || lower == "set-cookie2" { continue }
+            responseHeaders[lower] = value
         }
         let status = response.head.status
-        onRequestCompleted?(helperRequest.method, url, status)
-        responseObserver?(url, status, response.body)
+        onRequestCompleted?(helperRequest.method, finalURL, status)
+        responseObserver?(finalURL, status, response.body)
         return [
             "status": status,
             "statusText": response.head.statusText.isEmpty
                 ? HTTPURLResponse.localizedString(forStatusCode: status) : response.head.statusText,
             "headers": responseHeaders,
-            "url": response.head.url.isEmpty ? url.absoluteString : response.head.url,
+            "url": finalURL.absoluteString,
             "body": response.body.base64EncodedString(),
         ]
     }
@@ -252,35 +306,44 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
+    private nonisolated static let multiPartPublicSuffixes: Set<String> = [
+        "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn", "co.uk", "com.au", "co.jp",
+    ]
+
     /// RFC 6265 §5.2 for the attribute set Zalo's servers emit (`name=value; Domain; Path;
-    /// Expires; Max-Age; Secure; HttpOnly; SameSite`). The SDK's cookie-from-header-fields
-    /// helper is gone on this toolchain, and `HTTPCookie(properties:)` still does the storage
-    /// semantics (domain vs host-only cookies) this app relies on.
+    /// Expires; Max-Age; Secure; HttpOnly; SameSite`). Rejects cross-domain, IP-literal,
+    /// public-suffix, and insecure `Secure`/`__Secure-`/`__Host-` cookies.
     static func cookie(fromSetCookie value: String, url: URL) -> HTTPCookie? {
+        guard let rawHost = url.host()?.lowercased(), !rawHost.isEmpty else { return nil }
+        let isHTTPS = url.scheme?.lowercased() == "https"
         let parts = value.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
         guard let pair = parts.first, let equals = pair.firstIndex(of: "=") else { return nil }
         let name = String(pair[..<equals]).trimmingCharacters(in: .whitespaces)
         let cookieValue = String(pair[pair.index(after: equals)...])
         guard !name.isEmpty else { return nil }
+        var explicitDomain: String?
+        var path = "/"
+        var isSecure = false
         var properties: [HTTPCookiePropertyKey: Any] = [
             .name: name,
             .value: cookieValue,
             .path: "/",
-            .domain: url.host() ?? "",
+            .domain: rawHost,
         ]
         for attribute in parts.dropFirst() {
             let pieces = attribute.split(separator: "=", maxSplits: 1).map(String.init)
             switch pieces[0].lowercased() {
             case "domain" where pieces.count > 1 && !pieces[1].isEmpty:
-                // A leading dot is what makes a domain (not host-only) cookie.
-                properties[.domain] = pieces[1].hasPrefix(".") ? pieces[1] : "." + pieces[1]
+                explicitDomain = pieces[1].trimmingCharacters(in: .whitespaces)
             case "path" where pieces.count > 1 && !pieces[1].isEmpty:
-                properties[.path] = pieces[1]
+                path = pieces[1].trimmingCharacters(in: .whitespaces)
+                properties[.path] = path
             case "expires" where pieces.count > 1:
                 if let date = expiresDate(pieces[1]) { properties[.expires] = date }
             case "max-age" where pieces.count > 1:
                 if let seconds = Int(pieces[1]) { properties[.maximumAge] = seconds }
             case "secure":
+                isSecure = true
                 properties[.secure] = "TRUE"
             case "httponly":
                 break // HTTPCookiePropertyKey cannot represent it; irrelevant for an in-process jar
@@ -294,6 +357,23 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
             default:
                 break
             }
+        }
+        if isSecure && !isHTTPS { return nil }
+        let lowerName = name.lowercased()
+        if lowerName.hasPrefix("__secure-") && !(isHTTPS && isSecure) { return nil }
+        if lowerName.hasPrefix("__host-") && !(isHTTPS && isSecure && explicitDomain == nil && path == "/") { return nil }
+        if let rawAttrDomain = explicitDomain {
+            let attrDomain = String(rawAttrDomain.drop(while: { $0 == "." })).lowercased()
+            guard !attrDomain.isEmpty, attrDomain.contains("."), !multiPartPublicSuffixes.contains(attrDomain) else {
+                return nil
+            }
+            var addr4 = in_addr(), addr6 = in6_addr()
+            if inet_aton(attrDomain, &addr4) == 1 || inet_pton(AF_INET6, attrDomain, &addr6) == 1 {
+                return nil
+            }
+            guard rawHost == attrDomain || rawHost.hasSuffix("." + attrDomain) else { return nil }
+            // A leading dot is what makes a domain (not host-only) cookie.
+            properties[.domain] = "." + attrDomain
         }
         return HTTPCookie(properties: properties)
     }
@@ -385,6 +465,13 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
     private func openSocket(_ body: [String: Any]) {
         guard let id = (body["id"] as? NSNumber)?.intValue,
               let urlString = body["url"] as? String, let url = URL(string: urlString) else { return }
+        guard let scheme = url.scheme?.lowercased(), scheme == "wss" || scheme == "ws",
+              !Self.isBlockedDestination(url) else {
+            socketTrace?("ws#\(id) blocked destination")
+            emit(id, "error", [:])
+            emit(id, "close", ["code": 1006, "reason": "blocked url", "wasClean": false])
+            return
+        }
         let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.map(\.name) ?? []
         socketTrace?("ws#\(id) open \(url.host() ?? "")\(url.path()) params=\(params) open-sockets=\(sockets.count)")
         let protocols = body["protocols"] as? [String] ?? []
@@ -407,7 +494,7 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
         // Cookie matching is scheme-based (http/https); attach the session cookies
         // (zpw_sek …) to the wss upgrade explicitly, as Chromium does.
         var httpsComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        httpsComponents?.scheme = url.scheme == "ws" ? "http" : "https"
+        httpsComponents?.scheme = url.scheme?.lowercased() == "ws" ? "http" : "https"
         if let cookieURL = httpsComponents?.url,
            let cookies = session.configuration.httpCookieStorage?.cookies(for: cookieURL), !cookies.isEmpty {
             headers.append(contentsOf: HTTPCookie.requestHeaderFields(with: cookies).map { ($0.key, $0.value) })
@@ -574,7 +661,8 @@ final class NetworkProxy: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     private func emit(_ id: Int, _ type: String, _ payload: [String: Any]) {
-        webView?.callAsyncJavaScript(
+        guard let webView, OfficialClientHost.isTrustedOrigin(webView.url) else { return }
+        webView.callAsyncJavaScript(
             "window.__zaloNet && window.__zaloNet.socketEvent(id, type, payload)",
             arguments: ["id": id, "type": type, "payload": payload],
             in: nil, in: .page, completionHandler: nil

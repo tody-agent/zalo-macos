@@ -36,12 +36,18 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
 	_ = os.Remove(*socketPath)
+	oldMask := syscall.Umask(0o077)
 	listener, err := net.Listen("unix", *socketPath)
+	syscall.Umask(oldMask)
 	if err != nil {
 		log.Fatalf("listen %s: %v", *socketPath, err)
 	}
 	// Only Olaz's own user may talk to it.
-	_ = os.Chmod(*socketPath, 0o700)
+	if err := os.Chmod(*socketPath, 0o700); err != nil {
+		listener.Close()
+		_ = os.Remove(*socketPath)
+		log.Fatalf("chmod %s: %v", *socketPath, err)
+	}
 
 	// Die with the parent (Olaz terminates us explicitly, this is the backstop) and on signals.
 	sigs := make(chan os.Signal, 1)

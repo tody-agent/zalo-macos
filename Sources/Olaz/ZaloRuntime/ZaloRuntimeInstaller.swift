@@ -252,6 +252,15 @@ struct ZaloRuntimeInstaller: Sendable {
             try await Self.run("/usr/bin/ditto", [app.appendingPathComponent(part).path, target.path])
         }
         try CallHelperSignature.verify(executable: ZaloRuntime.helper("ZaloCall", in: staging))
+        let stagedAsar = staging.appendingPathComponent("Contents/Resources/app.asar")
+        var asarStat = Darwin.stat()
+        guard lstat(stagedAsar.path, &asarStat) == 0, (asarStat.st_mode & S_IFMT) == S_IFREG else {
+            throw Failure(message: "Bản sao app.asar không hợp lệ.")
+        }
+        let archive = try AsarArchive(url: stagedAsar)
+        guard archive.contains("pc-dist/index.html"), archive.contains("pc-dist/login.html") else {
+            throw Failure(message: "Bản sao Zalo thiếu nội dung pc-dist.")
+        }
         guard ZaloRuntime.isComplete(staging) else { throw Failure(message: "Bản sao Zalo không đầy đủ.") }
         try? fm.removeItem(at: destination)
         try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)

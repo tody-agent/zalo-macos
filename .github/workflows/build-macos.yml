@@ -1,0 +1,71 @@
+name: Build Hardened Olaz macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'hardening/**'
+      - 'build/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          go version
+          node --version
+
+      - name: Verify sqlite-host JS protocol
+        run: node --no-warnings scripts/check-sqlite-host.js
+
+      - name: Verify FingerprintHelper Go module and vet
+        working-directory: FingerprintHelper
+        run: |
+          CGO_ENABLED=0 go vet ./...
+
+      - name: Run Swift test suite
+        run: swift test
+
+      - name: Build Release Olaz.app bundle
+        run: OLAZ_VERSION=1.1.1-hardened OLAZ_BUILD=1.1.1 ./scripts/make-app.sh release
+
+      - name: Verify app bundle and code signature
+        run: |
+          test -x build/Olaz.app/Contents/MacOS/Olaz
+          test -x build/Olaz.app/Contents/MacOS/olaz-fingerprint-helper
+          test -d build/Olaz.app/Contents/Resources/Olaz_Olaz.bundle
+          codesign --verify --deep --strict --verbose=2 build/Olaz.app
+          codesign -d --entitlements :- build/Olaz.app
+
+      - name: Package DMG and ZIP installers
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent build/Olaz.app dist/Olaz-macos-arm64.zip
+          STAGE="$(mktemp -d)"
+          cp -R build/Olaz.app "$STAGE/Olaz.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Olaz" -srcfolder "$STAGE" -ov -format UDZO dist/Olaz-macos-arm64.dmg
+          rm -rf "$STAGE"
+          (cd dist && shasum -a 256 Olaz-macos-arm64.dmg Olaz-macos-arm64.zip | tee SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Olaz-macos-arm64-installer
+          path: |
+            dist/Olaz-macos-arm64.dmg
+            dist/Olaz-macos-arm64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
