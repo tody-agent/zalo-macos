@@ -20,7 +20,7 @@ final class OfficialClientHost: NSObject {
         case sharedWorker = "shared-worker.html"
     }
 
-    static let scheme = "zalo-app"
+    nonisolated static let scheme = "zalo-app"
     nonisolated static func isTrustedOrigin(_ url: URL?) -> Bool {
         guard let url else { return false }
         return url.scheme?.lowercased() == Self.scheme
