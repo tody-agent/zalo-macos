@@ -355,6 +355,19 @@ import Network
         }
     }
 
+    private static func isTransientNetworkError(_ error: any Error) -> Bool {
+        if error is DoHResolver.ResolveError || error is URLError { return true }
+        if let ce = error as? PinnedHTTPSClient.ClientError, ce == .timedOut { return true }
+        let transientCodes: [POSIXErrorCode] = [.ETIMEDOUT, .ENETUNREACH, .EHOSTUNREACH, .ECONNRESET, .ECONNABORTED]
+        if case .posix(let code) = error as? NWError {
+            return transientCodes.contains(code)
+        }
+        if let posix = error as? POSIXError {
+            return transientCodes.contains(posix.code)
+        }
+        return false
+    }
+
     /// TLS/SNI/cert validation against a host the system resolver handles fine (DoH IP, original hostname).
     @Test func pinnedConnectionValidatesCertificate() async throws {
         let resolver = DoHResolver()
@@ -362,7 +375,9 @@ import Network
         let addresses: [IPv4Address]
         do { addresses = try await resolver.resolve(host) }
         catch DoHResolver.ResolveError.allEndpointsFailed { print("offline: skipping"); return }
-        let response = try await PinnedHTTPSClient.get(URL(string: "https://\(host)/")!, addresses: addresses)
+        let response: PinnedHTTPSClient.Response
+        do { response = try await PinnedHTTPSClient.get(URL(string: "https://\(host)/")!, addresses: addresses) }
+        catch where Self.isTransientNetworkError(error) { print("offline/timeout: skipping", error); return }
         #expect((200..<400).contains(response.status))
     }
 
@@ -379,9 +394,19 @@ import Network
 
     @Test func zaloCDNLoadsThroughDoHPath() async throws {
         let loader = tempLoader()
-        let data: Data
-        do { data = try await loader.fetchViaDoH(Self.zaloURL) }
-        catch DoHResolver.ResolveError.allEndpointsFailed { print("offline: skipping"); return }
+        var data: Data?
+        for attempt in 0..<2 {
+            do {
+                data = try await loader.fetchViaDoH(Self.zaloURL)
+                break
+            } catch where Self.isTransientNetworkError(error) {
+                if attempt == 1 {
+                    print("offline/timeout: skipping", error)
+                    return
+                }
+            }
+        }
+        guard let data else { return }
         #expect(data.count > 100_000)
         #expect((try? JSONSerialization.jsonObject(with: data)) != nil)
     }

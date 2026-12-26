@@ -373,15 +373,25 @@ private func hasQuarantine(_ url: URL) -> Bool { getxattr(url.path, "com.apple.q
     @MainActor @Test func queueIsLIFOAndDropsCancelledWork() async {
         let resolver = MediaResolver(maxConcurrent: 1)
         var order: [String] = []
+        var releaseHead: CheckedContinuation<Void, Never>?
         let gate = Task { @MainActor in
-            await resolver.resolve(key: "head") { try? await Task.sleep(for: .milliseconds(80)); order.append("head"); return .expired }
+            await resolver.resolve(key: "head") {
+                await withCheckedContinuation { releaseHead = $0 }
+                order.append("head")
+                return .expired
+            }
         }
-        try? await Task.sleep(for: .milliseconds(20))             // head holds the only slot
+        while releaseHead == nil { await Task.yield() }           // head deterministically holds the only slot
         let stale = Task { @MainActor in await resolver.resolve(key: "stale") { order.append("stale"); return .expired } }
+        await Task.yield(); await Task.yield()
         let older = Task { @MainActor in await resolver.resolve(key: "older") { order.append("older"); return .expired } }
+        await Task.yield(); await Task.yield()
         let newest = Task { @MainActor in await resolver.resolve(key: "newest") { order.append("newest"); return .expired } }
-        try? await Task.sleep(for: .milliseconds(20))
+        await Task.yield(); await Task.yield()
         stale.cancel()                                            // its view scrolled away while queued
+        try? await Task.sleep(for: .milliseconds(30))
+        await Task.yield()
+        releaseHead?.resume()
         _ = await gate.value; _ = await older.value; _ = await newest.value; _ = await stale.value
         #expect(order == ["head", "newest", "older"])
     }
